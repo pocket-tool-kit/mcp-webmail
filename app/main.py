@@ -12,6 +12,7 @@ from filelock import FileLock, Timeout
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import DATA, ROOT, load_config
+from .mail_filter import FieldName, MatchMode, SearchFolder
 from .db import Database
 from .imap_sync import SyncService
 from .mcp_server import make_mcp
@@ -134,16 +135,47 @@ def create_app(settings=None, database=None, enable_sync=True, configuration=Non
     async def save_account(account_id: str, data: AccountInput):
         if account_id != data.id:
             raise HTTPException(400, "Account ID mismatch")
-        result = await asyncio.to_thread(config_manager().save_account, data)
+        async with sync.account_changes:
+            result = await asyncio.to_thread(config_manager().save_account, data)
         sync.status.pop(account_id, None)
         sync.wake.set()
         return result
 
+    @app.delete("/api/settings/accounts/{account_id}")
+    async def delete_account(account_id: str):
+        manager = config_manager()
+        async with sync.account_changes, db.connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            for table in ("emails", "folders", "search_folders"):
+                await conn.execute(f"DELETE FROM {table} WHERE account_id=?", (account_id,))
+            # Preserve send_attempts, which protects against duplicate deliveries.
+            result = await asyncio.to_thread(manager.delete_account, account_id)
+            await conn.commit()
+            sync.status.pop(account_id, None)
+        sync.wake.set()
+        return result
+
+    @app.get("/api/search-folders")
+    async def search_folders():
+        return await db.rows("SELECT * FROM search_folders ORDER BY name")
+
+    @app.post("/api/search-folders")
+    async def save_search_folder(rule: SearchFolder):
+        async with sync.account_changes:
+            if rule.account_id is not None and settings.find_account(rule.account_id) is None:
+                raise ValueError("アカウントが見つかりません。")
+            return await db.save_search_folder(rule)
+
+    @app.delete("/api/search-folders/{folder_id}")
+    async def delete_search_folder(folder_id: int):
+        await db.delete_search_folder(folder_id)
+        return {"deleted": True}
+
     @app.get("/api/emails")
     async def emails(query: str = Query(default="", max_length=500), account_id: str | None = None,
                      folder: str | None = None, limit: int = Query(default=50, ge=1, le=200),
-                     offset: int = Query(default=0, ge=0)):
-        return await db.search(query, account_id, limit, folder, offset)
+                     offset: int = Query(default=0, ge=0), field: FieldName = "all", mode: MatchMode = "literal"):
+        return await db.search(query, account_id, limit, folder, offset, field, mode)
 
     @app.get("/api/emails/{email_id}")
     async def detail(email_id: int):

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import aiosqlite
 
+from .mail_filter import COLUMNS, compile_pattern
 from .config import DATA
 from .mail_parser import PARSER_VERSION
 
@@ -16,6 +17,10 @@ from .mail_parser import PARSER_VERSION
 # dropped and re-fetched (send_attempts is kept: it guards against resends).
 SCHEMA_VERSION = PARSER_VERSION
 SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS search_folders (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+ query TEXT NOT NULL, field TEXT NOT NULL, mode TEXT NOT NULL, account_id TEXT, folder TEXT
+)""",
     """CREATE TABLE IF NOT EXISTS emails (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  account_id TEXT NOT NULL, folder TEXT NOT NULL, uid INTEGER NOT NULL,
@@ -162,20 +167,55 @@ class Database:
                                        for uid, mail in messages.items() if uid in flags])
             await db.commit()
 
-    async def search(self, query="", account_id=None, limit=20, folder=None, offset=0):
+    async def save_search_folder(self, rule):
+        if not rule.name.strip() or not rule.query:
+            raise ValueError("フォルダ名と検索条件を入力してください。")
+        if rule.mode != "literal":
+            compile_pattern(rule.query, rule.mode)
+        async with self.connect() as db:
+            try:
+                cursor = await db.execute(
+                    "INSERT INTO search_folders(name,query,field,mode,account_id,folder) VALUES(?,?,?,?,?,?)",
+                    (rule.name.strip(), rule.query, rule.field, rule.mode, rule.account_id, rule.folder))
+                await db.commit()
+                return {"id": cursor.lastrowid}
+            except aiosqlite.IntegrityError:
+                raise ValueError("同じ名前の検索フォルダがあります。") from None
+
+    async def delete_search_folder(self, folder_id):
+        async with self.connect() as db:
+            await db.execute("DELETE FROM search_folders WHERE id=?", (folder_id,))
+            await db.commit()
+
+    async def search(self, query="", account_id=None, limit=20, folder=None, offset=0,
+                     field="all", mode="literal"):
         if not 1 <= limit <= 200 or offset < 0 or len(query) > 500:
             raise ValueError("Invalid search bounds")
+        if field not in COLUMNS or mode not in {"literal", "wildcard", "regex"}:
+            raise ValueError("Invalid filter")
         clauses, args = [], []
+        pattern = None
         if query:
-            escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            clauses.append("(subject LIKE ? ESCAPE '\\' OR sender LIKE ? ESCAPE '\\' OR body_text LIKE ? ESCAPE '\\')")
-            args.extend([f"%{escaped}%"] * 3)
+            columns = COLUMNS[field]
+            if mode == "literal":
+                escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                clauses.append("(" + " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for col in columns) + ")")
+                args.extend([f"%{escaped}%"] * len(columns))
+            else:
+                pattern = compile_pattern(query, mode)
+                clauses.append("(" + " OR ".join(f"matches({col})" for col in columns) + ")")
         for name, value in (("account_id", account_id), ("folder", folder)):
             if value is not None:
                 clauses.append(f"{name}=?")
                 args.append(value)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        return await self.rows("SELECT id,account_id,folder,uid,subject,sender,date_ts,is_seen,has_attachments,substr(body_text,1,180) AS snippet FROM emails" + where + " ORDER BY date_ts DESC,id DESC LIMIT ? OFFSET ?", (*args, limit, offset))
+        sql = ("SELECT id,account_id,folder,uid,subject,sender,date_ts,is_seen,has_attachments,"
+               "substr(body_text,1,180) AS snippet FROM emails" + where + " ORDER BY date_ts DESC,id DESC LIMIT ? OFFSET ?")
+        async with self.connect() as db:
+            if pattern is not None:
+                await db.create_function("matches", 1, lambda value: pattern.search(value) is not None)
+            async with db.execute(sql, (*args, limit, offset)) as cursor:
+                return [dict(row) for row in await cursor.fetchall()]
 
     DETAIL_SQL = ("SELECT e.*, f.uidvalidity, (SELECT state FROM send_attempts s WHERE e.message_id<>'' AND "
                   "s.account_id=e.account_id AND s.message_id=e.message_id) AS send_state "

@@ -1,5 +1,6 @@
 import json
 import shutil
+import sqlite3
 from unittest.mock import patch
 
 import pytest
@@ -177,3 +178,31 @@ def test_web_auth_no_secret_echo_and_save(manager):
 async def test_mcp_has_no_account_or_unlock_tools(manager):
     server = make_mcp(manager.settings, EmptyDatabase(), manager)
     assert {tool.name for tool in await server.list_tools()} == {"list_accounts", "search_emails", "get_email_detail", "get_thread", "create_draft"}
+
+
+def test_delete_account_and_search_folders(manager, db):
+    app = create_app(configuration=manager, database=db, enable_sync=False)
+    headers = {"Authorization": "Bearer " + "w" * 40}
+    with TestClient(app, base_url="http://localhost", headers=headers) as client:
+        with sqlite3.connect(db.path) as conn:
+            for name in ("work", "other"):
+                conn.execute("INSERT INTO folders VALUES(?,?,1)", (name, "INBOX"))
+                conn.execute("INSERT INTO emails(account_id,folder,uid,subject) VALUES(?,?,1,?)",
+                             (name, "INBOX", "report 123"))
+        path = "/api/search-folders"
+        rule = {"name": "Reports", "query": "report [0-9]+", "field": "subject", "mode": "regex"}
+        assert client.post(path, json=dict(rule, query="(")).status_code == 400
+        assert client.post(path, json=rule).status_code == 200
+        assert client.post(path, json=dict(rule, name="Work", account_id="work")).status_code == 200
+        delete_path = "/api/settings/accounts/work"
+        assert client.delete(delete_path).status_code == 400
+        assert len(client.get("/api/emails").json()) == 2
+        unlock(manager)
+        assert client.delete(delete_path).json()["accounts"] == []
+        assert ConfigurationManager(manager.path).public_state()["accounts"] == []
+        saved, = client.get(path).json()
+        assert saved["name"] == "Reports"
+        params = {k: saved[k] for k in ("query", "field", "mode")}
+        assert [r["account_id"] for r in client.get("/api/emails", params=params).json()] == ["other"]
+        assert client.delete(f"{path}/{saved['id']}").status_code == 200
+        assert client.get(path).json() == []

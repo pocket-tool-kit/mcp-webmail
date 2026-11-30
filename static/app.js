@@ -2,6 +2,16 @@
 const $ = id => document.getElementById(id);
 let token = "", accounts = [], accountId = null, folder = null, offset = 0;
 let current = null, replyId = null, listGeneration = 0, detailGeneration = 0;
+let appliedFilter = {query: "", field: "all", mode: "literal"};
+let activeRule = null;
+function applyFilter(rule, id = null) {
+  appliedFilter = {query: rule.query, field: rule.field, mode: rule.mode};
+  activeRule = id;
+  for (const key of Object.keys(appliedFilter)) $(key).value = appliedFilter[key];
+}
+function formFilter() {
+  return {query: $("query").value, field: $("field").value, mode: $("mode").value};
+}
 const pageSize = 50;
 function status(text, error = false) { $("status").textContent = text; $("status").classList.toggle("error", error); }
 function element(tag, text, className) {
@@ -27,7 +37,7 @@ async function loadAccounts() {
     for (const f of account.folders) {
       const button = element("button", `${f.folder}  ${f.unread}/${f.total}`, "folder");
       if (accountId === account.id && folder === f.folder) button.classList.add("active");
-      button.onclick = () => { accountId = account.id; folder = f.folder; refresh().catch(fail); };
+      button.onclick = () => { activeRule = null; accountId = account.id; folder = f.folder; refresh().catch(fail); };
       $("accounts").append(button);
     }
   }
@@ -36,7 +46,7 @@ async function loadAccounts() {
 async function loadMessages(append = false) {
   const generation = ++listGeneration;
   if (!append) offset = 0;
-  const params = new URLSearchParams({query: $("query").value, limit: pageSize, offset});
+  const params = new URLSearchParams({...appliedFilter, limit: pageSize, offset});
   if (accountId) params.set("account_id", accountId);
   if (folder) params.set("folder", folder);
   const rows = await api(`/api/emails?${params}`);
@@ -53,7 +63,32 @@ async function loadMessages(append = false) {
   $("more").classList.toggle("hidden", rows.length < pageSize);
 }
 function fail(error) { status(error.message || String(error), true); }
-async function refresh() { await loadAccounts(); await loadMessages(); }
+async function loadSearchFolders() {
+  const rules = await api("/api/search-folders");
+  const list = $("search-folders");
+  list.replaceChildren();
+  for (const rule of rules) {
+    const row = element("div", undefined, "rule");
+    const open = element("button", rule.name, "folder");
+    open.classList.toggle("active", activeRule === rule.id);
+    open.onclick = () => {
+      accountId = rule.account_id; folder = rule.folder;
+      applyFilter(rule, rule.id); refresh().catch(fail);
+    };
+    const remove = element("button", "削除");
+    remove.setAttribute("aria-label", rule.name + " の検索条件を削除");
+    remove.onclick = async () => {
+      if (!confirm("検索フォルダ「" + rule.name + "」を削除しますか？ メールは保持されます。")) return;
+      try {
+        await api("/api/search-folders/" + rule.id, {method: "DELETE"});
+        if (activeRule === rule.id) applyFilter({query: "", field: "all", mode: "literal"});
+        await refresh();
+      } catch (e) { fail(e); }
+    };
+    row.append(open, remove); list.append(row);
+  }
+}
+async function refresh() { await Promise.all([loadAccounts(), loadSearchFolders()]); await loadMessages(); }
 function safeHTML(html) {
   // Template contents are inert; remove navigation and executable containers
   // before placing anything into the sandboxed iframe.
@@ -152,8 +187,18 @@ $("draft-form").onsubmit = async event => {
   } catch (e) { $("draft-error").textContent = e.message; }
   finally { $("save-draft").disabled = false; }
 };
-$("search-form").onsubmit = event => { event.preventDefault(); loadMessages().catch(fail); };
-$("all").onclick = () => { accountId = null; folder = null; refresh().catch(fail); };
+$("search-form").onsubmit = event => { event.preventDefault(); applyFilter(formFilter()); refresh().catch(fail); };
+$("save-filter").onclick = async () => {
+  const filter = formFilter();
+  if (!filter.query) return status("保存する検索条件を入力してください。", true);
+  const name = prompt("検索フォルダ名（現在のアカウント・フォルダ範囲も保存します）");
+  if (!name?.trim()) return;
+  try {
+    const rule = await api("/api/search-folders", {method: "POST", body: JSON.stringify({...filter, name, account_id: accountId, folder})});
+    applyFilter(filter, rule.id); await refresh(); status("検索フォルダを保存しました。");
+  } catch (e) { fail(e); }
+};
+$("all").onclick = () => { applyFilter({query: "", field: "all", mode: "literal"}); accountId = null; folder = null; refresh().catch(fail); };
 $("more").onclick = () => loadMessages(true).catch(fail);
 $("sync").onclick = async () => { try { await api("/api/sync", {method: "POST"}); status("同期を要求しました。数秒後に一覧を更新します。"); } catch (e) { fail(e); } };
 let syncErrorShown = false;
@@ -185,6 +230,7 @@ function selectAccount(id = "") {
   $("account-choice").value = account ? id : "";
   $("account-id").value = account?.id || "";
   $("account-id").readOnly = Boolean(account);
+  $("delete-account").disabled = !account;
   $("account-name").value = account?.name || "";
   $("account-email").value = account?.email || "";
   $("account-enabled").checked = account ? account.enabled : true;
@@ -256,4 +302,20 @@ $("account-form").onsubmit = async event => {
     await refresh();
   } catch (e) { $("settings-error").textContent = e.message; }
   finally { $("save-account").disabled = false; }
+};
+
+$("delete-account").onclick = async () => {
+  const id = $("account-choice").value;
+  if (!id || !confirm("アカウント「" + id + "」の設定、端末内のメール、このアカウント専用の検索フォルダを削除しますか？ サーバー上のメールは保持されます。")) return;
+  $("account-fields").disabled = true;
+  $("settings-error").textContent = "";
+  try {
+    const result = await api("/api/settings/accounts/" + encodeURIComponent(id), {method: "DELETE"});
+    if (accountId === id) { accountId = null; folder = null; applyFilter({query: "", field: "all", mode: "literal"}); }
+    ++detailGeneration;
+    if (current?.account_id === id) { current = null; $("preview").replaceChildren(); }
+    clearAccountSecrets(); renderAccountSettings(result);
+    await refresh(); status("アカウントを削除しました。");
+  } catch (e) { $("settings-error").textContent = e.message; }
+  finally { $("account-fields").disabled = accountState.locked; }
 };

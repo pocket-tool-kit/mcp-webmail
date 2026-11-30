@@ -153,6 +153,7 @@ class SyncService:
         self.wake = asyncio.Event()
         self.stopping = False
         self.status = {}
+        self.account_changes = asyncio.Lock()
 
     async def sync_account(self, account):
         if not account.imap.password.get_secret_value():
@@ -172,7 +173,10 @@ class SyncService:
                         raise FolderMissing()
                     previous, known = await self.db.folder_state(account.id, folder, self.settings.max_message_bytes)
                     result = await asyncio.to_thread(snapshot, account, folder, previous, known, self.settings, client)
-                    await self.db.apply_snapshot(account.id, folder, *result)
+                    async with self.account_changes:
+                        if self.settings.find_account(account.id) is not account:
+                            return
+                        await self.db.apply_snapshot(account.id, folder, *result)
                     status["folders"][folder] = {"ok": True}
                 except Exception as exc:
                     # One folder failing must not stop the others.
@@ -195,13 +199,14 @@ class SyncService:
             status["ok"] = False
             detail = " / ".join(f"{name}: {error}" for name, error in failed.items())
             status["error"] = f"{status['error']} / {detail}" if "error" in status else detail
-        self.status[account.id] = status
+        if self.settings.find_account(account.id) is account:
+            self.status[account.id] = status
 
     async def run(self):
         while not self.stopping:
             self.wake.clear()
             for account in self.settings.accounts:
-                if not account.enabled or self.stopping:
+                if not account.enabled or self.stopping or self.settings.find_account(account.id) is not account:
                     continue
                 await self.sync_account(account)
             if not self.stopping:
