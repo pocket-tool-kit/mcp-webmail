@@ -210,6 +210,17 @@ class ConfigurationManager:
             self._failures = 0
             return self.public_state()
 
+    def delete_account(self, account_id):
+        with self._mutex:
+            if self._key is None:
+                raise ValueError("先にマスターパスワードでロックを解除してください。")
+            candidate = self.settings.model_copy(deep=True)
+            if candidate.find_account(account_id) is None:
+                raise ValueError("アカウントが見つかりません。")
+            candidate.accounts = [account for account in candidate.accounts if account.id != account_id]
+            self._write(candidate, self._key)
+            return self.public_state()
+
     def save_account(self, data: AccountInput):
         with self._mutex:
             if self._key is None:

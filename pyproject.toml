@@ -7,7 +7,7 @@ dependencies = [
   "fastapi>=0.115,<1", "uvicorn>=0.34,<1", "mcp==1.26.0",
   "aiosqlite>=0.20,<1", "pydantic>=2.10,<3", "imapclient>=3.0,<4",
   "email-validator>=2.2,<3", "filelock>=3.16,<4",
-  "cryptography>=46,<51",
+  "cryptography>=46,<51", "google-re2>=1.1",
 ]
 
 [dependency-groups]
